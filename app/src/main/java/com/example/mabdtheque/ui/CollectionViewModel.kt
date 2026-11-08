@@ -68,9 +68,10 @@ class CollectionViewModel(app: Application) : AndroidViewModel(app) {
 
     fun save(album: Album, onSaved: () -> Unit = {}) = viewModelScope.launch {
         // Attribue un identifiant de synchro au premier enregistrement
-        val toSave = if (album.syncId.isBlank()) {
-            album.copy(syncId = FirebaseSync.newSyncId())
-        } else album
+        val toSave = album.copy(
+            syncId = album.syncId.ifBlank { FirebaseSync.newSyncId() },
+            updatedAt = System.currentTimeMillis()
+        )
         val id = repository.save(toSave)
         // Pousse dans le cloud (silencieusement)
         if (FirebaseSync.isConfigured(appContext)) {
@@ -93,7 +94,14 @@ class CollectionViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Synchronisation complète : tire le cloud, fusionne, pousse les albums locaux sans syncId. */
+    /**
+     * Synchronisation complète bidirectionnelle :
+     * 1. Attribue un identifiant de synchro à TOUS les albums locaux qui n'en ont pas
+     *    (notamment ceux importés avant la mise en place de la synchro)
+     * 2. Applique les suppressions distantes, intègre les albums distants (avec couverture)
+     * 3. Pousse tous les albums locaux absents du cloud ou plus récents
+     * 4. Marque comme supprimés dans le cloud les albums absents localement
+     */
     fun sync(onDone: (String) -> Unit) = viewModelScope.launch {
         if (!FirebaseSync.isConfigured(appContext)) {
             onDone("Synchro non configurée.")
@@ -103,46 +111,91 @@ class CollectionViewModel(app: Application) : AndroidViewModel(app) {
             runCatching {
                 val pull = FirebaseSync.pullAll(appContext)
                     ?: return@runCatching "Impossible de contacter la base. Vérifiez l'URL et les règles d'accès."
-                val local = repository.allOnce()
-                val bySyncId = local.filter { it.syncId.isNotBlank() }
-                    .associateBy { it.syncId }.toMutableMap()
 
-                // 1. Applique les suppressions distantes
+                // 1. Identifiants de synchro pour tous les albums locaux
+                val now = System.currentTimeMillis()
+                repository.allOnce().filter { it.syncId.isBlank() }
+                    .forEach { album ->
+                        repository.save(
+                            album.copy(syncId = FirebaseSync.newSyncId(), updatedAt = now)
+                        )
+                    }
+                val local = repository.allOnce()
+                val localById = local.associateBy { it.syncId }.toMutableMap()
+
+                // 2. Suppressions distantes
                 pull.deletedSyncIds.forEach { deletedId ->
-                    bySyncId[deletedId]?.let { repository.delete(it) }
+                    localById[deletedId]?.let {
+                        repository.delete(it)
+                        localById.remove(deletedId)
+                    }
                 }
 
-                // 2. Intègre les albums distants (nouveaux ou mis à jour)
+                // 3. Intègre les albums distants (nouveaux ou plus récents que le local)
                 var added = 0
                 var updated = 0
+                var covers = 0
                 pull.albums.forEach { remote ->
-                    if (remote.syncId.isBlank()) return@forEach
-                    val existing = bySyncId[remote.syncId]
+                    val remoteAlbum = remote.album
+                    if (remoteAlbum.syncId.isBlank()) return@forEach
+                    val existing = localById[remoteAlbum.syncId]
                     if (existing == null) {
-                        repository.save(remote.copy(id = 0))
+                        var toInsert = remoteAlbum.copy(id = 0)
+                        if (remote.cover.isNotBlank()) {
+                            FirebaseSync.saveCoverFromBase64(
+                                appContext, remoteAlbum.syncId, remote.cover
+                            )?.let { path ->
+                                toInsert = toInsert.copy(coverPhotoPath = path)
+                                covers++
+                            }
+                        }
+                        repository.save(toInsert)
                         added++
-                    } else if (existing != remote.copy(id = existing.id, createdAt = existing.createdAt)) {
-                        repository.save(remote.copy(id = existing.id))
+                    } else if (remote.updatedAt > existing.updatedAt) {
+                        var newCoverPath = existing.coverPhotoPath
+                        if (remote.cover.isNotBlank() &&
+                            (existing.coverPhotoPath.isNullOrBlank() ||
+                                !java.io.File(existing.coverPhotoPath).exists())
+                        ) {
+                            FirebaseSync.saveCoverFromBase64(
+                                appContext, remoteAlbum.syncId, remote.cover
+                            )?.let { path ->
+                                newCoverPath = path
+                                covers++
+                            }
+                        }
+                        repository.save(
+                            remoteAlbum.copy(
+                                id = existing.id,
+                                coverPhotoPath = newCoverPath,
+                                createdAt = existing.createdAt
+                            )
+                        )
                         updated++
                     }
                 }
 
-                // 3. Pousse les albums locaux qui n'existent pas encore dans le cloud
+                // 4. Pousse les locaux absents du cloud ou plus récents
                 var pushed = 0
+                val remoteById = pull.albums.associateBy { it.album.syncId }
                 val afterPull = repository.allOnce()
-                val remoteIds = pull.albums.map { it.syncId }.toSet()
-                afterPull.filter { it.syncId.isNotBlank() && it.syncId !in remoteIds }
-                    .forEach { album ->
+                afterPull.forEach { album ->
+                    if (album.syncId.isBlank()) return@forEach
+                    val remote = remoteById[album.syncId]
+                    if (remote == null || album.updatedAt > remote.updatedAt) {
                         if (FirebaseSync.pushAlbum(appContext, album)) pushed++
                     }
+                }
 
-                // 4. Supprime du cloud les albums supprimés localement
+                // 5. Tombes pour les albums supprimés localement
                 val localIds = afterPull.map { it.syncId }.toSet()
                 pull.albums
+                    .map { it.album }
                     .filter { it.syncId.isNotBlank() && it.syncId !in localIds }
                     .forEach { FirebaseSync.pushTombstone(appContext, it.syncId) }
 
-                "Sync terminée : +$added ajoutés, ~$updated mis à jour, $pushed envoyés."
+                "Sync terminée : +$added ajoutés, ~$updated mis à jour, " +
+                    "$pushed envoyés, $covers couvertures récupérées."
             }.getOrElse { "Erreur de synchronisation : ${it.message}" }
         }
         onDone(message)
@@ -174,7 +227,9 @@ class CollectionViewModel(app: Application) : AndroidViewModel(app) {
                     continue
                 }
                 val withSyncId = row.copy(
-                    id = 0, syncId = FirebaseSync.newSyncId()
+                    id = 0,
+                    syncId = FirebaseSync.newSyncId(),
+                    updatedAt = System.currentTimeMillis()
                 )
                 repository.save(withSyncId)
                 importedAlbums.add(withSyncId)

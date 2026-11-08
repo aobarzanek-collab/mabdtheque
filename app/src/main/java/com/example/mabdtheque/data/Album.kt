@@ -34,6 +34,7 @@ data class Album(
     val syncId: String = "",
     val coverPhotoPath: String? = null,
     val notes: String = "",
+    val updatedAt: Long = 0,
     val createdAt: Long = System.currentTimeMillis()
 ) {
     val categoryEnum: Category get() = Category.fromName(category)

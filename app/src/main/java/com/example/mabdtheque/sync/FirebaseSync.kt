@@ -1,8 +1,13 @@
 package com.example.mabdtheque.sync
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Base64
 import com.example.mabdtheque.data.Album
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
@@ -35,9 +40,16 @@ object FirebaseSync {
             .apply()
     }
 
+    /** Album distant avec ses métadonnées de synchro. */
+    data class RemoteAlbum(
+        val album: Album,
+        val updatedAt: Long,
+        val cover: String
+    )
+
     // ---- JSON ----
 
-    fun albumToJson(album: Album): JSONObject = JSONObject().apply {
+    fun albumToJson(album: Album, coverBase64: String = ""): JSONObject = JSONObject().apply {
         put("syncId", album.syncId)
         put("seriesTitle", album.seriesTitle)
         put("albumTitle", album.albumTitle)
@@ -53,12 +65,12 @@ object FirebaseSync {
         put("isSigned", album.isSigned)
         put("owned", album.owned)
         put("category", album.category)
-        put("coverPhotoPath", album.coverPhotoPath ?: "")
         put("notes", album.notes)
-        put("updatedAt", System.currentTimeMillis())
+        put("cover", coverBase64)
+        put("updatedAt", if (album.updatedAt > 0) album.updatedAt else System.currentTimeMillis())
     }
 
-    fun jsonToAlbum(json: JSONObject): Album = Album(
+    private fun jsonToAlbum(json: JSONObject): Album = Album(
         syncId = json.optString("syncId", ""),
         seriesTitle = json.optString("seriesTitle", ""),
         albumTitle = json.optString("albumTitle", ""),
@@ -76,8 +88,9 @@ object FirebaseSync {
         isSigned = json.optBoolean("isSigned", false),
         owned = json.optBoolean("owned", true),
         category = json.optString("category", "BD"),
-        coverPhotoPath = json.optString("coverPhotoPath").ifBlank { null },
-        notes = json.optString("notes", "")
+        coverPhotoPath = null,
+        notes = json.optString("notes", ""),
+        updatedAt = json.optLong("updatedAt", 0)
     )
 
     // ---- HTTP REST ----
@@ -102,11 +115,12 @@ object FirebaseSync {
         }
     }
 
-    /** Pousse (ou remplace) un album dans le cloud. */
+    /** Pousse (ou remplace) un album dans le cloud, avec sa couverture si elle existe. */
     fun pushAlbum(context: Context, album: Album): Boolean {
         if (!isConfigured(context) || album.syncId.isBlank()) return false
+        val cover = coverToBase64(album.coverPhotoPath)
         val url = "${getUrl(context)}/${getCode(context)}/albums/${album.syncId}.json"
-        return request(url, "PUT", albumToJson(album).toString()) != null
+        return request(url, "PUT", albumToJson(album, cover).toString()) != null
     }
 
     /** Signale la suppression d'un album (pierre tombale) dans le cloud. */
@@ -120,7 +134,7 @@ object FirebaseSync {
     }
 
     data class PullResult(
-        val albums: List<Album>,
+        val albums: List<RemoteAlbum>,
         val deletedSyncIds: List<String>
     )
 
@@ -129,11 +143,20 @@ object FirebaseSync {
         if (!isConfigured(context)) return null
         val base = "${getUrl(context)}/${getCode(context)}"
         val albumsJson = request("$base/albums.json", "GET") ?: return null
-        val albums = ArrayList<Album>()
+        val albums = ArrayList<RemoteAlbum>()
         if (albumsJson != "null") {
             val root = JSONObject(albumsJson)
             root.keys().forEach { key ->
-                runCatching { albums.add(jsonToAlbum(root.getJSONObject(key))) }
+                runCatching {
+                    val obj = root.getJSONObject(key)
+                    albums.add(
+                        RemoteAlbum(
+                            album = jsonToAlbum(obj),
+                            updatedAt = obj.optLong("updatedAt", 0),
+                            cover = obj.optString("cover", "")
+                        )
+                    )
+                }
             }
         }
         val deleted = ArrayList<String>()
@@ -146,4 +169,47 @@ object FirebaseSync {
     }
 
     fun newSyncId(): String = UUID.randomUUID().toString()
+
+    // ---- Couvertures ----
+
+    /** Compresse la couverture en JPEG (~600 px) encodé en base64 pour le cloud. */
+    fun coverToBase64(path: String?): String {
+        if (path.isNullOrBlank()) return ""
+        val file = File(path)
+        if (!file.exists()) return ""
+        return runCatching {
+            val bitmap = BitmapFactory.decodeFile(path) ?: return ""
+            val maxSide = 600
+            val scale = minOf(
+                1f, maxSide.toFloat() / maxOf(bitmap.width, bitmap.height)
+            )
+            val scaled = if (scale < 1f) {
+                Bitmap.createScaledBitmap(
+                    bitmap,
+                    (bitmap.width * scale).toInt().coerceAtLeast(1),
+                    (bitmap.height * scale).toInt().coerceAtLeast(1),
+                    true
+                )
+            } else bitmap
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, 75, out)
+            Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        }.getOrDefault("")
+    }
+
+    /** Enregistre une couverture reçue du cloud ; retourne le chemin du fichier local. */
+    fun saveCoverFromBase64(context: Context, syncId: String, base64: String): String? {
+        if (base64.isBlank()) return null
+        return runCatching {
+            val bytes = Base64.decode(base64, Base64.NO_WRAP)
+            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                ?: return null
+            val dir = File(context.filesDir, "covers").apply { mkdirs() }
+            val file = File(dir, "sync_${syncId}.jpg")
+            file.outputStream().use {
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 85, it)
+            }
+            file.absolutePath
+        }.getOrNull()
+    }
 }
