@@ -203,49 +203,102 @@ class CollectionViewModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun repositoryAll(): List<Album> = repository.allOnce()
 
-    fun importAlbums(rows: List<Album>, onDone: (Int, Int) -> Unit) =
-        viewModelScope.launch {
-            var imported = 0
-            var duplicates = 0
-            val existing = repository.allOnce()
-            val existingKeys = existing.map {
-                Triple(
-                    Triple(it.seriesTitle.trim().lowercase(), it.volumeNumber, it.volumeEnd),
-                    it.volumeSuffix,
-                    it.isbn.trim()
-                )
-            }.toMutableSet()
-            val importedAlbums = ArrayList<Album>()
-            for (row in rows) {
-                val key = Triple(
-                    Triple(row.seriesTitle.trim().lowercase(), row.volumeNumber, row.volumeEnd),
-                    row.volumeSuffix,
-                    row.isbn.trim()
-                )
-                if (key in existingKeys) {
-                    duplicates++
-                    continue
-                }
-                val withSyncId = row.copy(
-                    id = 0,
-                    syncId = FirebaseSync.newSyncId(),
-                    updatedAt = System.currentTimeMillis()
-                )
-                repository.save(withSyncId)
-                importedAlbums.add(withSyncId)
-                existingKeys.add(key)
-                imported++
-            }
-            // Pousse les albums importés dans le cloud
-            if (FirebaseSync.isConfigured(appContext)) {
-                withContext(Dispatchers.IO) {
-                    importedAlbums.forEach {
-                        runCatching { FirebaseSync.pushAlbum(appContext, it) }
-                    }
-                }
-            }
-            onDone(imported, duplicates)
+    /**
+     * Import d'albums depuis un fichier Excel/CSV.
+     *
+     * Si updateExisting est vrai, les albums déjà présents (même série + même tome)
+     * sont MIS À JOUR avec les données du fichier : chaque champ non vide du fichier
+     * remplace la valeur actuelle ; les champs absents du fichier (photo, dédicace
+     * saisie sur le téléphone, notes) sont conservés tels quels.
+     * Sinon, les albums existants sont ignorés (doublons).
+     */
+    fun importAlbums(
+        rows: List<Album>,
+        updateExisting: Boolean,
+        onDone: (Int, Int, Int) -> Unit
+    ) = viewModelScope.launch {
+        var imported = 0
+        var duplicates = 0
+        var updated = 0
+        val now = System.currentTimeMillis()
+        val existing = repository.allOnce()
+        val existingByKey = HashMap<ImportKey, Album>()
+        existing.forEach {
+            existingByKey[importKey(it)] = it
         }
+        val pushed = ArrayList<Album>()
+        for (row in rows) {
+            val key = importKey(row)
+            val found = existingByKey[key]
+            if (found != null) {
+                if (updateExisting) {
+                    val merged = found.copy(
+                        seriesTitle = row.seriesTitle.ifBlank { found.seriesTitle },
+                        albumTitle = row.albumTitle.ifBlank { found.albumTitle },
+                        volumeNumber = row.volumeNumber ?: found.volumeNumber,
+                        volumeEnd = row.volumeEnd ?: found.volumeEnd,
+                        volumeSuffix = row.volumeSuffix.ifBlank { found.volumeSuffix },
+                        author = row.author.ifBlank { found.author },
+                        artist = row.artist.ifBlank { found.artist },
+                        colorist = row.colorist.ifBlank { found.colorist },
+                        publisher = row.publisher.ifBlank { found.publisher },
+                        publicationYear = row.publicationYear ?: found.publicationYear,
+                        isbn = row.isbn.ifBlank { found.isbn },
+                        isSigned = row.isSigned || found.isSigned,
+                        owned = row.owned,
+                        category = row.category,
+                        notes = row.notes.ifBlank { found.notes },
+                        updatedAt = found.updatedAt
+                    )
+                    if (merged != found) {
+                        val stamped = merged.copy(updatedAt = now)
+                        repository.save(stamped)
+                        pushed.add(stamped)
+                        updated++
+                    } else {
+                        duplicates++
+                    }
+                } else {
+                    duplicates++
+                }
+                continue
+            }
+            val withSyncId = row.copy(
+                id = 0,
+                syncId = FirebaseSync.newSyncId(),
+                updatedAt = now
+            )
+            repository.save(withSyncId)
+            pushed.add(withSyncId)
+            existingByKey[key] = withSyncId
+            imported++
+        }
+        // Pousse les albums importés / mis à jour dans le cloud
+        if (FirebaseSync.isConfigured(appContext)) {
+            withContext(Dispatchers.IO) {
+                pushed.forEach {
+                    runCatching { FirebaseSync.pushAlbum(appContext, it) }
+                }
+            }
+        }
+        onDone(imported, duplicates, updated)
+    }
+
+    private data class ImportKey(
+        val series: String,
+        val volumeNumber: Int?,
+        val volumeEnd: Int?,
+        val suffix: String,
+        val isbn: String
+    )
+
+    private fun importKey(album: Album) = ImportKey(
+        series = album.seriesTitle.trim().lowercase(),
+        volumeNumber = album.volumeNumber,
+        volumeEnd = album.volumeEnd,
+        suffix = album.volumeSuffix,
+        isbn = album.isbn.trim()
+    )
 
     fun lookupIsbn(isbn: String, onResult: (LookupResult?) -> Unit) =
         viewModelScope.launch {

@@ -147,8 +147,8 @@ class MainActivity : ComponentActivity() {
 
                 Screen.Import -> {
                     ImportScreen(
-                        onImport = { rows, done ->
-                            collectionViewModel.importAlbums(rows, done)
+                        onImport = { rows, updateExisting, done ->
+                            collectionViewModel.importAlbums(rows, updateExisting, done)
                         },
                         onBack = { screen = Screen.Home }
                     )

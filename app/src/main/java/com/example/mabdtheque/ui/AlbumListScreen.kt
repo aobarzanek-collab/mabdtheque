@@ -82,7 +82,7 @@ fun AlbumListScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("$categoryLabel ($totalCount) — v1.5") },
+                title = { Text("$categoryLabel ($totalCount) — v1.6") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(

@@ -42,13 +42,14 @@ data class SheetChoice(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ImportScreen(
-    onImport: (List<Album>, (Int, Int) -> Unit) -> Unit,
+    onImport: (List<Album>, Boolean, (Int, Int, Int) -> Unit) -> Unit,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
     var status by remember { mutableStateOf("1. Sélectionnez votre fichier Excel (.xls / .xlsx)") }
     var importing by remember { mutableStateOf(false) }
     var sheetChoices by remember { mutableStateOf<List<SheetChoice>>(emptyList()) }
+    var updateExisting by remember { mutableStateOf(true) }
     var parsedAlbumsBySheet by remember { mutableStateOf<List<Pair<SheetChoice, List<Album>>>>(emptyList()) }
 
     val filePicker = rememberLauncherForActivityResult(
@@ -154,6 +155,20 @@ fun ImportScreen(
                     }
                 }
 
+                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    androidx.compose.material3.Checkbox(
+                        checked = updateExisting,
+                        onCheckedChange = { updateExisting = it }
+                    )
+                    Text(
+                        "Mettre à jour les fiches existantes\n" +
+                            "(les champs non vides du fichier remplacent l'actuel ; " +
+                            "photos et dédicaces saisies dans l'appli sont conservées)",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(start = 4.dp)
+                    )
+                }
+
                 Button(
                     onClick = {
                         importing = true
@@ -161,10 +176,13 @@ fun ImportScreen(
                         val all = parsedAlbumsBySheet.flatMap { (choice, albums) ->
                             albums.map { it.copy(category = choice.category.name) }
                         }
-                        onImport(all) { ok, dup ->
+                        onImport(all, updateExisting) { ok, dup, upd ->
                             importing = false
-                            status = "Import terminé : $ok albums importés" +
-                                if (dup > 0) ", $dup doublons ignorés" else ""
+                            status = buildString {
+                                append("Import terminé : $ok albums importés")
+                                if (upd > 0) append(", $upd mis à jour")
+                                if (dup > 0) append(", $dup inchangés/ignorés")
+                            }
                             sheetChoices = emptyList()
                             parsedAlbumsBySheet = emptyList()
                         }
